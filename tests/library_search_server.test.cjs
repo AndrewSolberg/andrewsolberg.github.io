@@ -16,7 +16,7 @@ async function local(t,options={}){
 test('helper serves the app and health but no repository or arbitrary static files',async t=>{
   const {base}=await local(t,{fetchImpl:async()=>{throw Error('No upstream expected');}});
   const health=await fetch(base+'/api/library-health');
-  assert.deepEqual(await health.json(),{service:'library-search',version:1});
+  assert.deepEqual(await health.json(),{service:'library-search',version:1,generationVersion:2});
   assert.equal(health.headers.get('access-control-allow-origin'),null);
   const page=await fetch(base+'/library_semantic_search.html');assert.equal(page.status,200);assert.match(await page.text(),/<title>Library Search<\/title>/);
   const head=await fetch(base+'/',{method:'HEAD'});assert.equal(head.status,200);assert.equal(await head.text(),'');
@@ -47,6 +47,8 @@ test('URL allowlist rejects non-database hosts, custom ports, credentials and pr
   for(const url of ['http://lx2.loc.gov/sru/lcdb','https://127.0.0.1/api','https://localhost/api','https://lx2.loc.gov:444/sru/lcdb','https://user:pass@lx2.loc.gov/sru/lcdb','https://lx2.loc.gov.evil.example/sru/lcdb','https://archive.org/anything','https://openlibrary.org/','file:///C:/Users/andre/.git/config','https://lx2.loc.gov/sru/lcdb#secret'])assert.throws(()=>allowedURL(url));
   assert.equal(allowedURL(LOC).hostname,'lx2.loc.gov');
   assert.equal(allowedURL('https://archive.org/download/book-id/book-id_djvu.txt').hostname,'archive.org');
+  assert.throws(()=>allowedURL('https://library.oapen.org/rest/search?query=9780262621632'));
+  assert.throws(()=>allowedURL('https://directory.doabooks.org/rest/search?query=9780262621632'));
 });
 test('relay does not accept arbitrary methods, headers, bodies or malformed JSON',async t=>{
   let calls=0;const {base,post}=await local(t,{maxRequestBytes:512,fetchImpl:async()=>{calls++;return new Response('{}');}});

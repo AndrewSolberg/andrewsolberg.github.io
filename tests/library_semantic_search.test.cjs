@@ -36,10 +36,20 @@ const unit = index => Array.from({length:384}, (_,i) => i===index ? 1 : 0);
 function indexed(text, index=0) {
   return {text, source:'Test fixture', vector:unit(index), chunks:[{text, vector:unit(index)}], modelKey:C.MODEL_KEY};
 }
+function canonical(book,text,index=0){
+  book.searchSummary={...C.emptySearchSummary(),text,kind:'condensed',sources:[{label:'Test publisher',url:'https://publisher.example/book'}],evidenceKey:C.summaryEvidenceKey(book),generationModel:'fixture-local',generationVersion:C.SUMMARY_GENERATION_VERSION,generationCalls:1,evidenceBlocks:1,vector:unit(index),modelKey:C.MODEL_KEY,tokenCount:40};
+  return book;
+}
 function book(id='book-1', title='Collected research') {
   return {id,title,author:'Editor Example',isbn:'9780140328721',fields:Object.fromEntries(C.FIELDS.map(f => [f.id,C.emptyField()])),chapters:[]};
 }
 const weights = field => Object.fromEntries(C.FIELDS.map(f => [f.id,f.id===field ? 1 : 0]));
+async function prepareBackup(h,downloads){
+  const before=downloads.length;h.click('#backup-btn');h.click('#export-backup');
+  for(let attempt=0;attempt<300&&downloads.length===before;attempt++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.ok(downloads.length>before,'The full backup should become a downloadable file. '+h.$('#export-status').textContent);
+  h.$('#export-dialog').close();await new Promise(resolve=>setTimeout(resolve,0));
+}
 const ISBN='9780140328721';
 const OTHER='9780439064873';
 
@@ -67,8 +77,8 @@ test('legacy snapshots retain summary and contents, invalidate only their joint 
   assert.equal(migrated.fields.contents,undefined);
   assert.equal(migrated.fields.bibliography.text,'');
   assert.equal(migrated.chapters[0].parentId,migrated.id);
-  assert.match(migrated.chapters[0].fields.summary.text,/Chapter overview/);
-  assert.match(migrated.chapters[0].fields.summary.text,/Local topics/);
+  assert.equal(migrated.chapters[0].fields.summary.text,'');
+  assert.equal(migrated.chapters[0].fields.title.vector.length,0);
   assert.equal(migrated.chapters[0].fields.contents,undefined);
   const first=JSON.stringify(saved);
   C.validateSnapshot(saved);
@@ -92,16 +102,18 @@ test('catalog imports combine description and contents and retain cited sources'
   assert.equal(C.ready(b.fields.summary),false);
 });
 
-test('bibliography similarity contributes independently and missing fields are excluded', () => {
+test('canonical summary provides one book score independent of legacy fields and weights', () => {
   const b=book();
   b.fields.summary=indexed('Summary mentions water.',1);
   b.fields.bibliography=indexed('Climate Research, by A. Author.',0);
+  assert.equal(C.scoreBook(b,unit(0),weights('bibliography')).score,null,'Legacy field vectors do not substitute for the canonical summary.');
+  canonical(b,'A neutral summary grounded in the collected book sources.',0);
   assert.equal(C.scoreBook(b,unit(0),weights('bibliography')).score,1);
-  assert.equal(C.scoreBook(b,unit(0),weights('summary')).score,0);
+  assert.equal(C.scoreBook(b,unit(0),weights('summary')).score,1);
   const combined={...weights('summary'),bibliography:3};
-  assert.equal(C.scoreBook(b,unit(0),combined).score,.75);
+  assert.equal(C.scoreBook(b,unit(0),combined).score,1);
   b.fields.bibliography=C.emptyField();
-  assert.equal(C.scoreBook(b,unit(0),combined).score,0,'An absent bibliography must not add weight to the denominator.');
+  assert.equal(C.scoreBook(b,unit(0),combined).score,null,'Changing source evidence invalidates its cached summary score.');
   assert.equal(C.scoreBook(b,unit(0),weights('bibliography')).score,null);
 });
 
@@ -113,7 +125,8 @@ test('chapters have stable identifiers, deduplicate across sources, and survive 
   const chapter=b.chapters[0], id=chapter.id;
   assert.equal(chapter.parentId,b.id);
   assert.equal(chapter.author,'Chapter Author');
-  assert.match(chapter.fields.bibliography.text,/Jones/);
+  assert.equal(chapter.fields.bibliography.text,'');
+  assert.equal(chapter.fields.summary.text,'');
   C.mergeChapters(b,[{...raw,id:'different-provider-identifier'}]);
   assert.equal(b.chapters.length,1,'The same chapter title must not create duplicates on enrichment.');
   assert.equal(b.chapters[0].id,id);
@@ -122,31 +135,32 @@ test('chapters have stable identifiers, deduplicate across sources, and survive 
   incoming.fields.title={...C.emptyField(),text:b.title};
   const merged=C.mergeBooks([b],[incoming]).books[0];
   assert.equal(merged.chapters.length,1);
-  assert.equal(C.ready(merged.chapters[0].fields.summary),true);
+  assert.equal(C.ready(merged.chapters[0].fields.summary),false);
+  assert.equal(merged.chapters[0].fields.summary.text,'');
   const saved=JSON.parse(JSON.stringify({format:'personal-library-search',version:2,books:[merged]}));
   C.validateSnapshot(saved);
   assert.equal(saved.books[0].chapters[0].id,id);
-  assert.equal(C.ready(saved.books[0].chapters[0].fields.summary),true);
+  assert.equal(C.ready(saved.books[0].chapters[0].fields.summary),false);
 });
 
-test('chapter fields are searchable without borrowing parent scores', () => {
+test('chapters are excluded from ranking and comparison entries', () => {
   const b=book();
   b.fields.summary=indexed('Parent topic',1);
   C.mergeChapters(b,[{title:'An independent chapter'}]);
   b.chapters[0].fields.summary=indexed('Chapter topic',0);
+  canonical(b,'A neutral parent book summary.',1);
   const entries=C.entries([b]);
-  assert.equal(entries.length,2);
+  assert.equal(entries.length,1);
   const ranked=C.rank(entries,unit(0),weights('summary'));
-  assert.equal(ranked[0].id,b.chapters[0].id);
-  assert.equal(ranked[0].score,1);
-  assert.equal(ranked[1].id,b.id);
-  assert.equal(ranked[1].score,0);
+  assert.equal(ranked[0].id,b.id);
+  assert.equal(ranked[0].score,0);
+  assert.equal(C.scoreBook(b.chapters[0],unit(0),weights('summary')).score,null);
   const compared=V.compare(entries,unit(0),unit(1),weights('summary'),C,'raw');
-  assert.equal(compared.length,2);
-  assert.equal(compared.find(p => p.id===b.chapters[0].id).rawX,1);
+  assert.equal(compared.length,1);
+  assert.equal(compared.find(p => p.id===b.chapters[0].id),undefined);
 });
 
-test('same-title chapters retain distinct positions and richer abstracts replace title-only stubs', () => {
+test('same-title chapters retain distinct positions while chapter abstracts are discarded', () => {
   const b=book();
   C.mergeChapters(b,[{title:'Introduction',chapterNumber:1},{title:'Introduction',chapterNumber:4}]);
   assert.equal(b.chapters.length,2);
@@ -156,9 +170,9 @@ test('same-title chapters retain distinct positions and richer abstracts replace
   C.mergeChapters(b,[{title:'Introduction',chapterNumber:1,summary:'The first section introduces climate observations.',bibliography:'Ada. Climate observations. 2021.'},{title:'Introduction',chapterNumber:4,summary:'The fourth section introduces river systems.'}]);
   assert.equal(b.chapters.length,2);
   assert.equal(b.chapters[0].id,firstID);
-  assert.match(b.chapters[0].fields.summary.text,/climate observations/);
-  assert.match(b.chapters[1].fields.summary.text,/river systems/);
-  assert.match(b.chapters[0].fields.bibliography.text,/Ada/);
+  assert.equal(b.chapters[0].fields.summary.text,'');
+  assert.equal(b.chapters[1].fields.summary.text,'');
+  assert.equal(b.chapters[0].fields.bibliography.text,'');
 });
 
 test('PDF extraction separates chapter text and cited bibliography while embedding contents with summary', () => {
@@ -260,11 +274,12 @@ test('pipeline retains successful metadata when another provider fails', async (
   assert.match(result.fields.title.text,/Matched title/);
 });
 
-test('aborting a source pipeline prevents subsequent provider requests', async () => {
+test('aborting a source pipeline prevents new provider requests after cancellation', async () => {
   const controller=new AbortController(),calls=[];
-  const client=new S.Client({interval:0,sleep:async()=>{},fetchImpl:async url => {calls.push(String(url));controller.abort();throw Error('Aborted request');}});
+  const client=new S.Client({interval:0,sleep:async()=>{},fetchImpl:async(url,options)=>{assert.equal(options.signal.aborted,false,'Cancelled jobs must not start a new fetch.');calls.push(String(url));controller.abort();throw Error('Aborted request');}});
   await assert.rejects(client.lookup(ISBN,{I,archiveEnabled:false,locEnabled:true,hathiEnabled:true,crossrefEnabled:true,signal:controller.signal}),/stop|abort/i);
-  assert.equal(calls.length,1);
+  const completed=calls.length;assert.ok(completed>=1);
+  await new Promise(resolve=>setTimeout(resolve,0));assert.equal(calls.length,completed,'No request should start after the aborted lookup settles.');
 });
 
 test('credentials required by selected providers are reported without echoing supplied secrets', async () => {
@@ -368,26 +383,27 @@ test('aborting relay transport cancels its pending local request', async () => {
   assert.equal(requestSignal.aborted,true);
 });
 
-test('OAPEN and DOAB metadata preserve abstracts, contents and cited references with exact ISBN matching', () => {
-  const data=[{handle:'20.500.12657/example',metadata:[
-    {key:'dc.identifier.isbn',value:ISBN},
-    {key:'dc.title',value:'Open ecological research'},
-    {key:'dc.description.abstract',value:'An openly published account of ecology.'},
-    {key:'dc.description.tableofcontents',value:'Climate communities\nWater systems'},
-    {key:'dc.relation.references',value:'Smith. Ecology. 2020.'},
-    {key:'dc.subject',value:'Ecology'},
-    {key:'dc.contributor.author',value:'Example Author'}
-  ]}];
-  for(const provider of ['OAPEN','DOAB']){
-    const result=S.repository(data,ISBN,I,{provider,url:'https://example.org/books'});
-    assert.match(result.fields.summary.text,/openly published/);
-    assert.match(result.fields.summary.text,/Climate communities/);
-    assert.match(result.fields.bibliography.text,/Smith/);
-    assert.match(result.fields.subjects.text,/Ecology/);
-    assert.equal(result.chapters.length,2);
-    assert.equal(result.author,'Example Author');
-    assert.equal(S.repository(data,OTHER,I,{provider}),null);
-  }
+test('removed sources cannot make requests through legacy lookup options', async () => {
+  const calls=[];
+  const client=new S.Client({interval:0,sleep:async()=>{},fetchImpl:async url=>{calls.push(String(url));throw Error('Removed source was contacted.');}});
+  const result=await client.lookup(ISBN,{I,archiveEnabled:false,oapenEnabled:true,doabEnabled:true});
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(plain(result.statuses),[]);
+  assert.deepEqual(plain(result.fields),{});
+});
+
+test('source selection keeps successful and unqueried providers without the two failed sources',async t=>{
+  const skill=process.env.LIBRARY_TEST_SKILL_DIR||path.join(os.homedir(),'.codex','skills','local-web-testing');
+  const harnessFile=path.join(skill,'scripts','harness.mjs');
+  if(!fs.existsSync(harnessFile))return t.skip('Install local-web-testing to exercise the interface.');
+  const {createHarness}=await import(pathToFileURL(harnessFile).href);
+  const h=await createHarness({target:path.join(root,'library_semantic_search.html')});
+  try{
+    assert.equal(h.$('#material-oapen'),null);assert.equal(h.$('#material-doab'),null);
+    for(const id of ['archive','loc','hathi','crossref','bnf'])assert.equal(h.$('#material-'+id).checked,true,id);
+    for(const id of ['google','worldcat','dpla','europeana'])assert.ok(h.$('#material-'+id),id+' remains optional');
+    assert.deepEqual(h.errors,[]);assert.equal(h.blockedRequests.length,0);
+  }finally{await h.close();}
 });
 
 test('DPLA and Europeana matching requires edition identifiers before accepting descriptions', () => {
@@ -432,7 +448,7 @@ test('MARC catalog mapping extracts summary, contents and subjects while rejecti
   } finally {await window.happyDOM.close();}
 });
 
-test('results expose independent chapter details, edits, filters, comparison, and exports', async t => {
+test('results keep chapters in informational dropdowns and exclude them from scoring and exports', async t => {
   if(process.env.LIBRARY_TEST_MODULE_DIR)return t.skip('UI checks use the assembled distributable HTML.');
   const skill=process.env.LIBRARY_TEST_SKILL_DIR || path.join(os.homedir(),'.codex','skills','local-web-testing');
   const harnessFile=path.join(skill,'scripts','harness.mjs');
@@ -441,6 +457,7 @@ test('results expose independent chapter details, edits, filters, comparison, an
   const b=book('fixture-parent','An edited research volume');
   b.fields.title=indexed(b.title,1);
   b.fields.summary=indexed('Parent overview of the research collection.',1);
+  canonical(b,'Canonical overview of this edited research volume.',1);
   C.mergeChapters(b,[{title:'Climate and communities',author:'Chapter Writer',summary:'Chapter climate evidence.',bibliography:'Original cited climate research. 2020.'}]);
   const chapter=b.chapters[0];
   chapter.fields.summary=indexed('Chapter climate evidence.',0);
@@ -467,15 +484,12 @@ test('results expose independent chapter details, edits, filters, comparison, an
     const disclosure=h.$('details.chapter-dropdown[data-chapters="'+b.id+'"]');
     assert.ok(disclosure,'Book result needs a chapter dropdown.');
     disclosure.open=true;
-    h.click('[data-select-chapter="'+chapter.id+'"]');
-    assert.match(h.$('#details').textContent,/Chapter Writer/);
-    assert.match(h.$('#details').textContent,/Chapter climate evidence/);
-    assert.match(h.$('#details').textContent,/Original cited climate research/);
-    h.click('#details [data-edit]');
-    h.$('#edit-field').value='bibliography';
-    h.$('#edit-field').dispatchEvent(new h.window.Event('change',{bubbles:true}));
-    h.$('#edit-text').value='Revised cited research. 2024.';
-    h.$('#edit-form').dispatchEvent(new h.window.Event('submit',{bubbles:true,cancelable:true}));
+    assert.match(disclosure.textContent,/Chapter Writer/);
+    assert.match(disclosure.textContent,/Climate and communities/);
+    assert.equal(h.$('[data-select-chapter]'),null,'Chapters must not have a separate result or details entry.');
+    assert.equal(h.$('.chapter-score'),null,'Dropdown chapters have no similarity scores.');
+    assert.equal(h.document.querySelectorAll('#results tr[data-book]').length,1);
+    assert.match(h.$('#details').textContent,/An edited research volume/);
     const downloads=[];
     h.window.URL.createObjectURL=blob=>{downloads.push(blob);return 'blob:regression-fixture';};
     h.window.URL.revokeObjectURL=()=>{};
@@ -487,14 +501,15 @@ test('results expose independent chapter details, edits, filters, comparison, an
       'material-europeana-key':'fixture-europeana-session-secret'
     };
     for(const [id,value]of Object.entries(credentials))h.$('#'+id).value=value;
-    h.click('#backup-btn');
+    await prepareBackup(h,downloads);
     const backupText=await downloads.at(-1).text();
     for(const secret of Object.values(credentials))assert.ok(!backupText.includes(secret),'Export data must omit session credentials.');
     const exported=JSON.parse(backupText);
     const savedChapter=exported.books[0].chapters[0];
-    assert.equal(savedChapter.fields.bibliography.text,'Revised cited research. 2024.');
-    assert.equal(C.ready(savedChapter.fields.bibliography),false);
-    assert.equal(C.ready(savedChapter.fields.summary),true,'Editing bibliography must preserve the chapter summary vector.');
+    assert.equal(savedChapter.fields.bibliography.text,'');
+    assert.equal(savedChapter.fields.summary.text,'');
+    assert.ok(Object.values(savedChapter.fields).every(field=>!field.vector.length&&!field.chunks.length),'Existing chapter vectors must be removed when the saved catalog is loaded.');
+    assert.equal(C.summaryReady(exported.books[0]),true);
     assert.equal(exported.books[0].fields.summary.text,b.fields.summary.text);
     const embedded=[];
     h.window.LibraryEmbeddingClient=class {
@@ -506,28 +521,30 @@ test('results expose independent chapter details, edits, filters, comparison, an
     };
     h.click('#build-btn');
     for(let attempt=0;attempt<100 && h.$('#pause-btn').hidden===false;attempt++)await new Promise(resolve=>setTimeout(resolve,2));
-    assert.ok(embedded.includes('Revised cited research. 2024.'),'Indexing must send the chapter bibliography text to the embedding client. '+JSON.stringify({embedded,status:h.$('#status-title').textContent,notice:h.$('#notice').textContent,disabled:h.$('#build-btn').disabled}));
-    assert.ok(!embedded.includes('Chapter climate evidence.'),'Already indexed chapter summaries must be reused.');
+    assert.ok(!embedded.some(text=>/Chapter climate evidence|Original cited climate research|Climate and communities/.test(text)),'The embedding worker must never receive chapter text. '+JSON.stringify({embedded,status:h.$('#status-title').textContent,notice:h.$('#notice').textContent}));
     assert.match(h.$('#status-title').textContent,/ready/i);
-    h.click('#backup-btn');
+    await prepareBackup(h,downloads);
     const indexedBackup=JSON.parse(await downloads.at(-1).text());
-    assert.equal(C.ready(indexedBackup.books[0].chapters[0].fields.bibliography),true);
+    assert.equal(indexedBackup.books[0].chapters[0].fields.bibliography.vector.length,0);
     h.$('#filter').value='Climate and communities';
     h.$('#filter').dispatchEvent(new h.window.Event('input',{bubbles:true}));
     assert.ok(h.$('[data-book="'+b.id+'"]'),'Chapter-title filters must retain the parent row.');
     assert.equal(h.$('details[data-chapters="'+b.id+'"]').open,true);
     h.click('#csv-btn');
     const csv=await downloads.at(-1).text();
-    assert.match(csv,new RegExp(chapter.id.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
-    assert.match(csv,/bibliography/);
+    assert.ok(!csv.includes(chapter.id),'Ranking CSV contains one record per book.');
+    assert.ok(csv.includes(b.id));
     h.click('#view-comparison');
-    assert.ok(h.$('[data-point="'+chapter.id+'"]'),'Chapter must appear in the two-query comparison.');
+    assert.equal(h.$('[data-point="'+chapter.id+'"]'),null,'Chapter must not appear in the two-query comparison.');
+    assert.ok(h.$('[data-point="'+b.id+'"]'),'The parent book remains a comparison point.');
     h.click('#save-applet-btn');
     const savedApplet=await downloads.at(-1).text();
-    assert.match(savedApplet,/Revised cited research\. 2024\./);
+    assert.match(savedApplet,/Canonical overview of this edited research volume\./);
+    const appletSeed=JSON.parse(savedApplet.match(/<script id="initial-data" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+    assert.equal(appletSeed.books[0].chapters[0].fields.summary.text,'','Saved applet has no active chapter summary.');
+    assert.equal(appletSeed.books[0].chapters[0].sourceMaterial.summary.text,'Chapter climate evidence.','Imported chapter source text remains available in archival backup data.');
     for(const secret of Object.values(credentials))assert.ok(!savedApplet.includes(secret),'Save applet must omit session credentials from the HTML and embedded data.');
     h.click('#view-ranking');
-    h.click('#details [data-parent-book]');
     h.click('#details [data-chapter-add]');
     h.$('#chapter-title').value='References';
     h.$('#chapter-form').dispatchEvent(new h.window.Event('submit',{bubbles:true,cancelable:true}));
@@ -636,12 +653,13 @@ test('bulk enrichment reaches every ISBN after Open Library failure and enriches
     h.click('#isbn-fetch');
     for(let attempt=0;attempt<1000 && h.$('#isbn-fetch').disabled;attempt++)await new Promise(resolve=>setTimeout(resolve,2));
     assert.equal(h.$('#isbn-fetch').disabled,false,'Bulk lookup must finish.');
-    assert.deepEqual(requested,isbns,'An unavailable Open Library must not stop the other sources after the first batch.');
+    assert.equal(requested.length,isbns.length,'Each ISBN should be enriched once.');
+    assert.deepEqual([...requested].sort(),[...isbns].sort(),'An unavailable Open Library must not stop the other sources after the first batch.');
     h.$('#isbn-dialog').close();
     const downloads=[];
     h.window.URL.createObjectURL=blob=>{downloads.push(blob);return 'blob:bulk-regression-fixture';};
     h.window.URL.revokeObjectURL=()=>{};h.window.HTMLAnchorElement.prototype.click=()=>{};
-    h.click('#backup-btn');
+    await prepareBackup(h,downloads);
     const exported=JSON.parse(await downloads.at(-1).text());
     const copies=exported.books.filter(b=>b.isbn===ISBN);
     assert.equal(copies.length,2);
